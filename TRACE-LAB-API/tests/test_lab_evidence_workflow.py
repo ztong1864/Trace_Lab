@@ -308,8 +308,48 @@ class PrepareSourcesTests(unittest.TestCase):
         import os
         from unittest import mock
 
-        with mock.patch.dict(os.environ, {"PDFTOTEXT": ""}), mock.patch("shutil.which", return_value=None):
+        with mock.patch.dict(os.environ, {"PDFTOTEXT": ""}), mock.patch("shutil.which", return_value=None),                 mock.patch.object(self.literature, "_git_bundled_pdftotext", return_value=[]):
             with self.assertRaisesRegex(self.literature.LiteratureError, "pdftotext"):
+                self.literature.find_pdftotext()
+
+    def _fake_git(self, root):
+        """A Git for Windows folder with its bundled pdftotext: <root>/cmd/git.exe, <root>/mingw64/bin/pdftotext.exe."""
+        (root / "cmd").mkdir(parents=True)
+        (root / "cmd" / "git.exe").write_bytes(b"")
+        (root / "mingw64" / "bin").mkdir(parents=True)
+        exe = root / "mingw64" / "bin" / "pdftotext.exe"
+        exe.write_bytes(b"")
+        return exe
+
+    def _no_install_folders(self):
+        return {"PDFTOTEXT": "", "ProgramFiles": "", "ProgramW6432": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}
+
+    def test_pdftotext_shipped_with_the_git_on_path_is_found(self):
+        # TRACE started from PowerShell or as a service: pdftotext is not on PATH, git is.
+        import os
+        from unittest import mock
+
+        exe = self._fake_git(self.base / "Git")
+        which = lambda name: str(self.base / "Git" / "cmd" / "git.exe") if name == "git" else None  # noqa: E731
+        with mock.patch.dict(os.environ, self._no_install_folders()), mock.patch("shutil.which", side_effect=which):
+            self.assertEqual(Path(self.literature.find_pdftotext()), exe)
+
+    def test_pdftotext_in_the_usual_git_install_folder_is_found(self):
+        import os
+        from unittest import mock
+
+        exe = self._fake_git(self.base / "Program Files" / "Git")
+        folders = {**self._no_install_folders(), "ProgramFiles": str(self.base / "Program Files")}
+        with mock.patch.dict(os.environ, folders), mock.patch("shutil.which", return_value=None):
+            self.assertEqual(Path(self.literature.find_pdftotext()), exe)
+
+    def test_a_pdftotext_setting_that_points_nowhere_is_named_in_the_error(self):
+        import os
+        from unittest import mock
+
+        missing = str(self.base / "nowhere" / "pdftotext.exe")
+        with mock.patch.dict(os.environ, {**self._no_install_folders(), "PDFTOTEXT": missing}),                 mock.patch("shutil.which", return_value=None):
+            with self.assertRaisesRegex(self.literature.LiteratureError, "does not exist"):
                 self.literature.find_pdftotext()
 
     def test_prepare_needs_a_project(self):

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import csv
+import hashlib
 import io
+import json
 import os
+import re
 import shutil
 import threading
 import uuid
@@ -70,6 +75,8 @@ EDITABLE_CONFIG_FIELDS = (
 LOCKED_CONFIG_FIELDS = ("project_id", "objective_name", "goal")
 # Largest CSV/JSON text accepted for one part of an upload (design, descriptors, ...).
 MAX_UPLOAD_PART_BYTES = 20 * 1024 * 1024
+# Most PDFs one add_evidence_papers request may carry.
+MAX_EVIDENCE_PAPERS = 10
 
 
 class ProjectBusyError(RuntimeError):
@@ -414,28 +421,51 @@ class LabBOService:
                         f"{len(clashes)} card_id(s) already exist in the project; nothing was imported.",
                         [f"card_id `{card_id}` already exists." for card_id in clashes],
                     )
-            backup_dir = _unique_backup_dir(
-                project.project_dir.parent / "_backups" / f"{project.project_dir.name}_evidence_{_timestamp_for_path()}"
-            )
-            backup_dir.mkdir(parents=True)
-            if old_path.exists():
-                shutil.copy2(old_path, backup_dir / old_path.name)
-            converted_from = ""
-            if not config.evidence_file.lower().endswith(".jsonl"):
-                shutil.copy2(project.config_path, backup_dir / "project.yaml")
-                converted_from = config.evidence_file
-                project.write_config(replace(config, evidence_file="evidence_cards.jsonl"))
             cards_out = (existing if mode == "append" else []) + new_cards
-            EvidenceStore(cards_out).write_jsonl(project.evidence_path)
+            backup_dir, converted_from = _write_evidence_cards(project, config, cards_out)
         return {
             "handle": self.handle_for(project.project_dir),
             "mode": mode,
             "imported_count": len(new_cards),
             "card_count": len(cards_out),
+            "card_ids": [card.card_id for card in new_cards],
             "evidence_file": project.load_config().evidence_file,
             "converted_from": converted_from,
             "backup_dir": str(backup_dir),
             **({"status_notes": status_notes} if status_notes else {}),
+        }
+
+    def remove_evidence(self, project_id_or_dir: str | Path, *, card_ids: list[str] | None) -> dict[str, Any]:
+        """Remove cards by card_id, e.g. to undo an accepted review sheet exactly (cards added since are kept),
+        including back to a project with no cards at all. The old evidence file is backed up, and the removed
+        cards come back whole in `removed_cards`."""
+        items = [card_ids] if isinstance(card_ids, str) else list(card_ids or [])
+        wanted = list(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
+        if not wanted:
+            raise ValueError("Give the card_ids to remove.")
+        project = LabProject(self.project_path(project_id_or_dir))
+        if not project.config_path.exists():
+            raise FileNotFoundError(f"No project `{project_id_or_dir}`.")
+        with _project_lock_or_busy(project.project_dir, "remove evidence"):
+            config = project.load_config()
+            existing = EvidenceStore.load(project.evidence_path).cards if project.evidence_path.exists() else []
+            present = {card.card_id for card in existing}
+            removed = [card_id for card_id in wanted if card_id in present]
+            if not removed:
+                raise ValueError(f"None of these card_ids is in the project: {', '.join(wanted[:10])}.")
+            kept = [card for card in existing if card.card_id not in set(removed)]
+            gone = [asdict(card) for card in existing if card.card_id in set(removed)]
+            backup_dir, converted_from = _write_evidence_cards(project, config, kept)
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "removed": removed,
+            "removed_count": len(removed),
+            "removed_cards": gone,  # every field, so a caller can put them back with an append import
+            "not_found": [card_id for card_id in wanted if card_id not in present],
+            "card_count": len(kept),
+            "evidence_file": project.load_config().evidence_file,
+            "converted_from": converted_from,
+            "backup_dir": str(backup_dir),
         }
 
     def accept_evidence_sheet(
@@ -451,12 +481,247 @@ class LabBOService:
 
         project_dir = self.project_path(project_id_or_dir)
         parsed = cards_from_sheet(project_dir, sheet_path)
-        summary = {key: parsed[key] for key in ("accepted", "rejected", "undecided", "sheet_path")}
+        summary = {key: parsed[key] for key in ("accepted", "rejected", "undecided", "sheet_path", "restored_cells")}
         if not parsed["cards"]:
             return {**summary, "imported_count": 0, "card_ids": []}
         result = self.import_evidence(project_id_or_dir, cards=parsed["cards"], mode="append")
         log_accepted(project_dir, parsed["cards"], sheet_path=parsed["sheet_path"], backup_dir=result["backup_dir"])
         return {**summary, **result, "card_ids": [card["card_id"] for card in parsed["cards"]]}
+
+    # --- Evidence cards from papers, for callers that cannot reach the project folder ---------------
+    # The CLI's evidence-prepare / -verify / -sheet / -accept over HTTP (FounDryClaw's trace-collab tool):
+    # papers, drafts and sheets travel as content; the work files stay in <project>/evidence_work/ as with
+    # the CLI, and only accepted rows of a reviewed sheet ever reach the project's evidence file.
+
+    def _evidence_project(self, project_id_or_dir: str | Path) -> LabProject:
+        project = LabProject(self.project_path(project_id_or_dir))
+        if not project.config_path.exists():
+            raise FileNotFoundError(f"No project `{project_id_or_dir}`.")
+        return project
+
+    def add_evidence_papers(self, project_id_or_dir: str | Path, *, papers: list[dict[str, Any]] | None) -> dict[str, Any]:
+        """Store uploaded PDFs ({name, content_b64}) in evidence_work/pdfs/ and prepare their text and packets.
+
+        A paper already added (same content, whatever its name) is not added again; its record comes back
+        with `already_added: true`.
+        """
+        from chem_agent_bo.lab import literature
+
+        items = list(papers or [])
+        if not items:
+            raise ValueError("Give at least one paper as {name, content_b64}.")
+        if len(items) > MAX_EVIDENCE_PAPERS:
+            raise ValueError(f"At most {MAX_EVIDENCE_PAPERS} papers per request; got {len(items)}.")
+        decoded: list[tuple[str, bytes]] = []
+        for index, item in enumerate(items, start=1):
+            if not isinstance(item, dict):
+                raise ValueError(f"Paper {index} must be an object with name and content_b64.")
+            name = _paper_file_name(item.get("name"), index)
+            raw = item.get("content_b64")
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"{name}: content_b64 is empty.")
+            try:
+                content = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError(f"{name}: content_b64 is not valid base64.") from exc
+            if len(content) > MAX_UPLOAD_PART_BYTES:
+                raise ValueError(f"{name} is larger than {MAX_UPLOAD_PART_BYTES // (1024 * 1024)} MB.")
+            if not content.startswith(b"%PDF-"):
+                raise ValueError(f"{name} is not a PDF file.")
+            decoded.append((name, content))
+        literature.find_pdftotext()  # a clear error before anything is stored
+        project = self._evidence_project(project_id_or_dir)
+        with _project_lock_or_busy(project.project_dir, "add papers"):
+            pdf_dir = literature.work_dir(project.project_dir) / "pdfs"
+            pdf_dir.mkdir(parents=True, exist_ok=True)
+            known = {
+                str(record["sha256"]): record
+                for record in literature.read_manifest(project.project_dir)
+                if record.get("sha256")
+            }
+            results: list[dict[str, Any] | None] = []
+            pending: list[tuple[int, Path]] = []
+            stored: dict[str, Path] = {}
+            for name, content in decoded:
+                sha = hashlib.sha256(content).hexdigest()
+                if sha in known:
+                    results.append({**_slim_paper_record(known[sha]), "already_added": True})
+                    continue
+                if sha in stored:  # the same paper twice in one request
+                    results.append({"file": name, "status": "duplicate", "note": f"Same content as {stored[sha].name}."})
+                    continue
+                target = pdf_dir / name
+                if target.exists() and literature.file_sha256(target) != sha:
+                    target = pdf_dir / f"{target.stem}_{sha[:8]}{target.suffix}"
+                target.write_bytes(content)
+                stored[sha] = target
+                pending.append((len(results), target))
+                results.append(None)
+            if pending:
+                prepared = literature.prepare_sources(project.project_dir, [path for _, path in pending])
+                for (position, _), record in zip(pending, prepared["sources"]):
+                    results[position] = _slim_paper_record(record)
+            else:
+                literature.write_context(project.project_dir)
+        papers_out = [item for item in results if item is not None]
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "papers": papers_out,
+            "ready_count": sum(1 for item in papers_out if item.get("status") == "ready"),
+        }
+
+    def evidence_packets(self, project_id_or_dir: str | Path, *, source_id: str) -> dict[str, Any]:
+        """The project's context.json and the reading packets of one prepared paper."""
+        from chem_agent_bo.lab import literature
+
+        project = self._evidence_project(project_id_or_dir)
+        base = literature.work_dir(project.project_dir)
+        wanted = str(source_id or "").strip()
+        if not wanted:
+            raise ValueError("source_id is required.")
+        record = {item["source_id"]: item for item in literature.read_manifest(project.project_dir)}.get(wanted)
+        if record is None:
+            raise FileNotFoundError(f"No paper `{wanted}` in this project's evidence work; add the paper first.")
+        if record.get("status") != "ready":
+            raise ValueError(f"Paper `{wanted}` has status {record.get('status')} and no packets. {record.get('note') or ''}".strip())
+        context_path = base / "context.json"
+        if not context_path.exists():
+            raise literature.LiteratureError("No evidence_work/context.json; add the papers again.")
+        packets = []
+        for name in record.get("packets") or []:
+            path = base / "packets" / name
+            if not path.exists():
+                raise literature.LiteratureError(f"Packet {name} is missing; add the paper again.")
+            packets.append({"name": name, "text": path.read_text(encoding="utf-8")})
+        return {
+            "handle": self.handle_for(project.project_dir),
+            **_slim_paper_record(record),
+            "context": json.loads(context_path.read_text(encoding="utf-8")),
+            "packets": packets,
+        }
+
+    def submit_evidence_drafts(
+        self,
+        project_id_or_dir: str | Path,
+        *,
+        jsonl: str | None,
+        name: str = "drafts",
+        mode: str = "replace",
+    ) -> dict[str, Any]:
+        """Write drafted findings to evidence_work/drafts/<name>.jsonl and check every draft against the papers."""
+        from chem_agent_bo.lab import literature
+
+        mode = str(mode or "replace").strip().lower()
+        if mode not in {"replace", "append"}:
+            raise ValueError(f"mode must be `replace` or `append`; got `{mode}`.")
+        text = str(jsonl or "").lstrip("﻿").replace("\r\n", "\n")
+        if not text.strip():
+            raise ValueError("The drafts JSONL is empty.")
+        _check_upload_size(text, "drafts JSONL")
+        project = self._evidence_project(project_id_or_dir)
+        base = literature.work_dir(project.project_dir)
+        if not (base / "context.json").exists():
+            raise literature.LiteratureError("No papers have been added to this project yet; add papers first.")
+        with _project_lock_or_busy(project.project_dir, "check drafts"):
+            drafts_dir = base / "drafts"
+            drafts_dir.mkdir(parents=True, exist_ok=True)
+            path = drafts_dir / f"{literature.slug(name or 'drafts')}.jsonl"
+            body = text if text.endswith("\n") else text + "\n"
+            if mode == "append" and path.exists():
+                existing = path.read_text(encoding="utf-8-sig")
+                body = (existing if not existing or existing.endswith("\n") else existing + "\n") + body
+            path.write_text(body, encoding="utf-8")
+            report = literature.verify_drafts(project.project_dir)
+        return {"handle": self.handle_for(project.project_dir), "drafts_file": path.name, "mode": mode, **report}
+
+    def build_evidence_sheet(self, project_id_or_dir: str | Path, *, force: bool = False) -> dict[str, Any]:
+        """Build review_sheet.csv from the drafts that passed and return its text."""
+        from chem_agent_bo.lab import literature
+
+        project = self._evidence_project(project_id_or_dir)
+        with _project_lock_or_busy(project.project_dir, "build the review sheet"):
+            result = literature.build_sheet(project.project_dir, force=force)
+            csv_text = Path(result["sheet_path"]).read_text(encoding="utf-8-sig")
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "sheet_file": Path(result["sheet_path"]).name,
+            "csv": csv_text,
+            **{key: result[key] for key in ("row_count", "skipped", "with_checks")},
+        }
+
+    def accept_uploaded_evidence_sheet(self, project_id_or_dir: str | Path, *, sheet_csv: str | None) -> dict[str, Any]:
+        """Keep the filled-in sheet as evidence_work/review_sheet_uploaded_<time>.csv and import its accepted rows."""
+        from chem_agent_bo.lab import literature
+
+        text = str(sheet_csv or "").lstrip("﻿")
+        if not text.strip():
+            raise ValueError("The review sheet is empty.")
+        _check_upload_size(text, "review sheet")
+        project = self._evidence_project(project_id_or_dir)
+        base = literature.work_dir(project.project_dir)
+        if not (base / "context.json").exists():
+            raise literature.LiteratureError("No papers have been added to this project yet, so no sheet can be accepted.")
+        with _project_lock_or_busy(project.project_dir, "accept the review sheet"):
+            path = _unique_file(base / f"review_sheet_uploaded_{_timestamp_for_path()}.csv")
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                handle.write(text)
+        # Not under the lock: accept_evidence_sheet imports through import_evidence, which takes it.
+        result = self.accept_evidence_sheet(project_id_or_dir, sheet_path=path)
+        return {**result, "uploaded_sheet": path.name}
+
+    def evidence_work_status(self, project_id_or_dir: str | Path) -> dict[str, Any]:
+        """Where the paper-to-card work of a project stands: papers, drafts, last check, sheet, accepted cards."""
+        from chem_agent_bo.lab import literature
+
+        project = self._evidence_project(project_id_or_dir)
+        base = literature.work_dir(project.project_dir)
+        papers = [
+            {key: value for key, value in _slim_paper_record(record).items() if key != "packets"}
+            | {"packet_count": len(record.get("packets") or [])}
+            for record in literature.read_manifest(project.project_dir)
+        ]
+        drafts = [
+            {"file": path.name, "lines": sum(1 for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip())}
+            for path in sorted((base / "drafts").glob("*.jsonl"))
+        ]
+        verified_records = literature._read_jsonl(base / "verified.jsonl")
+        verified = None
+        if verified_records:
+            verified = {"checked": len(verified_records)}
+            for status in ("ok", "rejected", "duplicate"):
+                verified[status] = sum(1 for item in verified_records if item.get("status") == status)
+        # The chemist's decisions are in the sheet they uploaded, not in the one TRACE built; a sheet built after
+        # the last upload starts a new round, so its (empty) decisions are the current ones.
+        uploads = sorted(base.glob("review_sheet_uploaded_*.csv"), key=lambda path: (path.stat().st_mtime, path.name))
+        built = base / literature.SHEET_NAME
+        current = uploads[-1] if uploads else None
+        if built.exists() and (current is None or built.stat().st_mtime > current.stat().st_mtime):
+            current = built
+        sheet = None
+        if current is not None:
+            decisions = [str(row.get("decision") or "").strip().lower() for row in literature._read_sheet_rows(current)]
+            accept, reject = decisions.count("accept"), decisions.count("reject")
+            sheet = {
+                "file": current.name,
+                "rows": len(decisions),
+                "accept": accept,
+                "reject": reject,
+                "undecided": len(decisions) - accept - reject,
+            }
+        # accepted.jsonl logs every accepted card; a card later removed (an undo, a replace) is no longer counted.
+        logged = {str(item.get("card_id")) for item in literature._read_jsonl(base / "accepted.jsonl")}
+        in_project = {card.card_id for card in EvidenceStore.load(project.evidence_path).cards}
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "started": (base / "context.json").exists(),
+            "papers": papers,
+            "drafts": drafts,
+            "verified": verified,
+            "sheet": sheet,
+            "uploaded_sheets": [path.name for path in uploads],
+            "accepted_cards": len(logged & in_project),
+            "accepted_removed": len(logged - in_project),
+        }
 
     def evidence_preview(self, project_id_or_dir: str | Path) -> dict[str, Any]:
         """Which evidence cards an ask would show the controller, and why the others never are."""
@@ -3048,8 +3313,28 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _write_evidence_cards(project: LabProject, config: Any, cards: list[Any]) -> tuple[Path, str]:
+    """Back up the project's evidence file (and project.yaml when a CSV evidence file is converted to
+    evidence_cards.jsonl), then write `cards`. Call with the project lock held. Returns (backup_dir, converted_from)."""
+    backup_dir = _unique_backup_dir(
+        project.project_dir.parent / "_backups" / f"{project.project_dir.name}_evidence_{_timestamp_for_path()}"
+    )
+    backup_dir.mkdir(parents=True)
+    old_path = project.evidence_path
+    if old_path.exists():
+        shutil.copy2(old_path, backup_dir / old_path.name)
+    converted_from = ""
+    if not config.evidence_file.lower().endswith(".jsonl"):
+        shutil.copy2(project.config_path, backup_dir / "project.yaml")
+        converted_from = config.evidence_file
+        project.write_config(replace(config, evidence_file="evidence_cards.jsonl"))
+    EvidenceStore(cards).write_jsonl(project.evidence_path)
+    return backup_dir, converted_from
+
+
 def _timestamp_for_path() -> str:
-    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    # Local time, like the evidence work files (literature.py) and the FounDryClaw tool's files, so names line up.
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
 
 
 def _unique_backup_dir(base: Path) -> Path:
@@ -3060,6 +3345,39 @@ def _unique_backup_dir(base: Path) -> Path:
         if not candidate.exists():
             return candidate
     raise RuntimeError(f"Could not allocate a unique backup directory near {base}.")
+
+
+def _unique_file(path: Path) -> Path:
+    """`path`, or `<stem>_2<suffix>`, `<stem>_3<suffix>`, ... when it is taken."""
+    if not path.exists():
+        return path
+    for index in range(2, 1000):
+        candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        if not candidate.exists():
+            return candidate
+    raise RuntimeError(f"Could not allocate a unique file name near {path}.")
+
+
+_UNSAFE_FILE_CHARS = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+
+
+def _paper_file_name(name: Any, index: int) -> str:
+    """A safe file name for an uploaded paper: the base name only, ending in .pdf."""
+    base = Path(str(name or "").replace("\\", "/")).name
+    base = _UNSAFE_FILE_CHARS.sub("_", base).strip(" .")
+    if not base:
+        base = f"paper_{index}.pdf"
+    if not base.lower().endswith(".pdf"):
+        base += ".pdf"
+    if len(base) > 150:
+        base = base[:146].rstrip(" .") + ".pdf"
+    return base
+
+
+def _slim_paper_record(record: dict[str, Any]) -> dict[str, Any]:
+    """A paper's manifest record without the server-side path and hash."""
+    keys = ("source_id", "file", "status", "page_count", "doi", "references_from_page", "packets", "note", "error")
+    return {key: record[key] for key in keys if key in record}
 
 
 def _clean(value: Any) -> str:

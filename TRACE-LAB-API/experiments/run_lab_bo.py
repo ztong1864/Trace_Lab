@@ -384,6 +384,11 @@ def main() -> None:
         )
         for card_id in result["card_ids"]:
             print(f"  + {card_id}")
+        if result.get("restored_cells"):
+            print(
+                "The sheet was not saved as UTF-8; characters it replaced with '?' were put back from the built sheet in: "
+                + ", ".join(result["restored_cells"])
+            )
         if result["imported_count"]:
             print(f"Project now has {result['card_count']} card(s). Previous file backed up in {result['backup_dir']}")
             print("Run evidence-preview to see which cards the controller will now be shown.")

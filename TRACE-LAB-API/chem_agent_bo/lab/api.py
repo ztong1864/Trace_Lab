@@ -17,6 +17,7 @@ from chem_agent_bo.lab.evidence import (
     EvidenceImportError,
     EvidenceStore,
 )
+from chem_agent_bo.lab.literature import SheetError
 from chem_agent_bo.lab.project import LabProject, ProjectConfig
 from chem_agent_bo.lab.service import LabBOService, ProjectBusyError, ProjectCheckError
 
@@ -174,6 +175,63 @@ def create_app(projects_root: str | Path):
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Evidence cards from papers: the evidence-prepare/-verify/-sheet/-accept CLI steps over HTTP ----
+    def _evidence_call(fn, *args, **kwargs) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except (SheetError, EvidenceImportError) as exc:
+            raise HTTPException(status_code=400, detail={"message": str(exc), "problems": exc.problems}) from exc
+        except ProjectBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - LiteratureError, ValueError: a readable 400
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/evidence/papers")
+    def add_evidence_papers(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Store PDFs ({papers: [{name, content_b64}]}, at most 10) and prepare their text and reading packets.
+        A paper already added (same content) is not added twice; scanned PDFs come back as `needs_ocr`."""
+        return _evidence_call(service.add_evidence_papers, project_id, papers=payload.get("papers"))
+
+    @app.post("/api/projects/{project_id}/evidence/remove")
+    def remove_evidence(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Remove evidence cards by card_id ({card_ids}), e.g. to undo an accepted review sheet; backed up first."""
+        return _evidence_call(service.remove_evidence, project_id, card_ids=payload.get("card_ids"))
+
+    @app.get("/api/projects/{project_id}/evidence/packets")
+    def evidence_packets(project_id: str, source_id: str = "") -> dict[str, Any]:
+        """The project's drafting context and the reading packets of one prepared paper."""
+        return _evidence_call(service.evidence_packets, project_id, source_id=source_id)
+
+    @app.post("/api/projects/{project_id}/evidence/drafts")
+    def submit_evidence_drafts(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save drafted findings ({jsonl, name, mode: replace|append}) and check every draft against the papers."""
+        return _evidence_call(
+            service.submit_evidence_drafts,
+            project_id,
+            jsonl=payload.get("jsonl"),
+            name=str(payload.get("name") or "drafts"),
+            mode=str(payload.get("mode") or "replace"),
+        )
+
+    @app.post("/api/projects/{project_id}/evidence/sheet")
+    def build_evidence_sheet(project_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Build the review sheet from the drafts that passed; returns its CSV text. A sheet with decisions
+        entered is only replaced with {force: true} (the old one is kept)."""
+        return _evidence_call(service.build_evidence_sheet, project_id, force=bool((payload or {}).get("force", False)))
+
+    @app.post("/api/projects/{project_id}/evidence/accept")
+    def accept_evidence_sheet(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Import the rows marked `accept` in a filled-in review sheet ({sheet_csv}); every accepted row is
+        re-checked against its paper and any problem stops the whole import."""
+        return _evidence_call(service.accept_uploaded_evidence_sheet, project_id, sheet_csv=payload.get("sheet_csv"))
+
+    @app.get("/api/projects/{project_id}/evidence/work")
+    def evidence_work_status(project_id: str) -> dict[str, Any]:
+        """Progress of the paper-to-card work: papers, drafts, last check, sheet decisions, accepted cards."""
+        return _evidence_call(service.evidence_work_status, project_id)
+
     @app.delete("/api/projects/{project_id}/registration")
     def unregister_project(project_id: str) -> dict[str, Any]:
         """Forget a registered project; its files are not touched."""
@@ -318,10 +376,15 @@ def create_app(projects_root: str | Path):
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/projects/{project_id}/evidence")
-    def evidence(project_id: str) -> dict[str, Any]:
+    def evidence(project_id: str, include_hidden: bool = False) -> dict[str, Any]:
+        """The cards the UI shows; include_hidden=true returns every card with every field (an exact copy, e.g. a
+        snapshot to restore with a replace import)."""
         try:
             project = LabProject(service.project_path(project_id))
             store = EvidenceStore.load(project.evidence_path)
+            if include_hidden:
+                cards = [asdict(card) for card in store.cards]
+                return {"evidence_path": str(project.evidence_path), "count": len(cards), "cards": cards}
             cards = []
             for card in store.cards:
                 if not _is_ui_visible_evidence(card):

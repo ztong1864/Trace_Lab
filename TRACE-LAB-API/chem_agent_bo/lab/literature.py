@@ -54,14 +54,39 @@ def work_dir(project_dir: str | Path) -> Path:
     return Path(project_dir) / WORK_DIR
 
 
+def _git_bundled_pdftotext() -> list[Path]:
+    """Where Git for Windows keeps the pdftotext it ships (`<Git>/mingw64/bin`): next to the git on PATH, then the
+    usual install folders. A TRACE started from PowerShell or as a service has Git's `cmd` folder on PATH at most,
+    not `mingw64/bin`, so PATH alone misses it. Nothing is found on other systems (no such folders)."""
+    roots: list[Path] = []
+    git = shutil.which("git")
+    if git:
+        for parent in Path(git).resolve().parents:  # <Git>/cmd/git.exe, <Git>/bin/git.exe, <Git>/mingw64/bin/git.exe
+            if (parent / "mingw64" / "bin").is_dir():
+                roots.append(parent)
+                break
+    for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        if os.environ.get(variable):
+            roots.append(Path(os.environ[variable]) / "Git")
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "Programs" / "Git")
+    return [root / "mingw64" / "bin" / "pdftotext.exe" for root in roots]
+
+
 def find_pdftotext() -> str:
-    """Locate poppler's pdftotext: $PDFTOTEXT, then PATH."""
+    """Locate pdftotext: $PDFTOTEXT, then PATH, then the copy Git for Windows ships."""
     configured = os.environ.get("PDFTOTEXT", "").strip()
-    found = configured if configured and Path(configured).exists() else shutil.which("pdftotext")
+    if configured and Path(configured).is_file():
+        return configured
+    found = shutil.which("pdftotext") or next(
+        (str(path) for path in _git_bundled_pdftotext() if path.is_file()), None
+    )
     if not found:
+        setting = f" PDFTOTEXT is set to {configured}, which does not exist." if configured else ""
         raise LiteratureError(
-            "pdftotext (poppler) was not found. Install poppler, or set the PDFTOTEXT environment "
-            "variable to the full path of pdftotext. In Git Bash it is usually already on the PATH."
+            f"pdftotext (poppler) was not found.{setting} Install poppler, or set the PDFTOTEXT environment "
+            "variable to the full path of pdftotext. On Windows, TRACE also uses the pdftotext that comes with "
+            "Git for Windows (<Git>\\mingw64\\bin\\pdftotext.exe)."
         )
     return found
 
@@ -848,6 +873,47 @@ def _read_sheet_rows(path: Path) -> list[dict[str, str]]:
         return [dict(row) for row in csv.DictReader(handle)]
 
 
+def restore_replaced_characters(edited: str, original: str) -> str:
+    """Put back the characters a non-UTF-8 save replaced with '?'.
+
+    Excel's plain "CSV" saves in the system code page (GBK on Chinese Windows); every character that code page
+    lacks -- ligatures such as ﬀ and ﬁ, ∼, −, thin spaces -- becomes '?' (two for one outside the BMP). Only runs of
+    '?' standing exactly where the original has such characters are put back; every other difference, i.e. the
+    reviewer's own edits, is kept.
+    """
+    edited, original = str(edited or ""), str(original or "")
+    if "?" not in edited or not original or edited == original:
+        return edited
+    pieces = []
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, original, edited, autojunk=False).get_opcodes():
+        old, new = original[i1:i2], edited[j1:j2]
+        replaced = tag == "replace" and set(new) == {"?"} and all(ord(char) > 127 for char in old)
+        pieces.append(old if replaced and len(old) <= len(new) <= 2 * len(old) else new)
+    return "".join(pieces)
+
+
+def _restore_from_built_sheets(rows: list[dict[str, str]], base: Path) -> list[str]:
+    """Undo '?' replacements in an uploaded sheet, cell by cell, against the sheets TRACE built (the current one
+    and those kept by a forced rebuild, newest winning). Returns the cells that were changed."""
+    built: dict[str, dict[str, str]] = {}
+    for path in [*sorted(base.glob("review_sheet_2*.csv")), base / SHEET_NAME]:
+        if path.exists():
+            built.update({str(row.get("card_id") or "").strip(): row for row in _read_sheet_rows(path)})
+    restored = []
+    for number, row in enumerate(rows, start=2):
+        original = built.get(str(row.get("card_id") or "").strip())
+        if not original:
+            continue
+        for column, value in row.items():
+            if column in (None, "decision") or not isinstance(value, str) or column not in original:
+                continue
+            fixed = restore_replaced_characters(value, original[column])
+            if fixed != value:
+                row[column] = fixed
+                restored.append(f"row {number} {column}")
+    return restored
+
+
 def cards_from_sheet(project_dir: str | Path, sheet_path: str | Path | None = None) -> dict[str, Any]:
     """Turn the accepted rows of a filled-in sheet into card dicts, re-checking each against the paper.
 
@@ -867,6 +933,7 @@ def cards_from_sheet(project_dir: str | Path, sheet_path: str | Path | None = No
     sources = {item["source_id"]: item for item in read_manifest(project_dir)}
     # The excerpt each card had when it was verified; an approximate match was flagged on the sheet then.
     verified_quotes = {str(item.get("card_id")): str(item.get("quote") or "") for item in _read_jsonl(base / "verified.jsonl")}
+    restored_cells = _restore_from_built_sheets(rows, base)
     problems: list[str] = []
     cards: list[dict[str, Any]] = []
     counts = {"accepted": 0, "rejected": 0, "undecided": 0}
@@ -910,20 +977,28 @@ def cards_from_sheet(project_dir: str | Path, sheet_path: str | Path | None = No
             existing_excerpts=[],
             reviewed=True,
         )
+        card_id = str(row.get("card_id") or "").strip()
+        excerpt = str(row.get("supporting_excerpt") or "")
+        # '?' left where the drafted excerpt had none: characters the sheet's encoding could not store.
+        unstored = excerpt.count("?") > verified_quotes.get(card_id, "").count("?")
+        save_hint = (
+            f"{label}: the excerpt has '?' where the paper has other characters, so the sheet was saved in a format "
+            "that cannot store them. Save it as CSV UTF-8 (in Excel: Save As > CSV UTF-8 (Comma delimited)) and upload "
+            "it again."
+        )
         if checked["errors"]:
             problems.extend(f"{label}: [{item['code']}] {item['message']}" for item in checked["errors"])
+            problems.extend([save_hint] if unstored else [])
             continue
         match = checked.get("quote_match") or {}
-        card_id = str(row.get("card_id") or "").strip()
-        if match.get("mode") == "fuzzy" and normalize_text(row.get("supporting_excerpt") or "") != normalize_text(
-            verified_quotes.get(card_id, "")
-        ):
+        if match.get("mode") == "fuzzy" and normalize_text(excerpt) != normalize_text(verified_quotes.get(card_id, "")):
             # Approximate matching exists for PDF text-layer noise in a drafted quote. A quote someone typed over
             # must be word for word, or "highest" could become "lowest" and still be filed as the paper's words.
             problems.append(
                 f"{label}: [quote_edited_not_verbatim] The edited excerpt is not word for word in the paper "
                 f"(closest match {match.get('score')}). Restore the drafted excerpt or copy the text from the PDF exactly."
             )
+            problems.extend([save_hint] if unstored else [])
             continue
         counts["accepted"] += 1
         cards.append(
@@ -954,7 +1029,7 @@ def cards_from_sheet(project_dir: str | Path, sheet_path: str | Path | None = No
         raise SheetError(
             f"{len(problems)} problem(s) in the accepted rows; nothing was imported.", problems
         )
-    return {"cards": cards, "sheet_path": str(path), **counts}
+    return {"cards": cards, "sheet_path": str(path), **counts, "restored_cells": restored_cells}
 
 
 def log_accepted(project_dir: str | Path, cards: list[dict[str, Any]], *, sheet_path: str, backup_dir: str) -> None:

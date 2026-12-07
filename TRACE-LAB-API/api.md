@@ -22,6 +22,13 @@
 | POST | `/api/admin/projects/remove-all` | 管理员：清空项目根目录下的全部项目（默认关闭，需口令） |
 | GET | `/api/projects/{project_id}/recommendations` | 获取所有推荐批次 |
 | GET | `/api/projects/{project_id}/evidence` | 获取证据卡 |
+| POST | `/api/projects/{project_id}/evidence/papers` | 从论文起草证据卡：上传 PDF，提取文本和阅读包 |
+| GET | `/api/projects/{project_id}/evidence/packets` | 从论文起草证据卡：取起草上下文和某篇论文的阅读包 |
+| POST | `/api/projects/{project_id}/evidence/drafts` | 从论文起草证据卡：提交草稿并逐条核对 |
+| POST | `/api/projects/{project_id}/evidence/sheet` | 从论文起草证据卡：生成审阅表 |
+| POST | `/api/projects/{project_id}/evidence/accept` | 从论文起草证据卡：按填好的审阅表导入 |
+| POST | `/api/projects/{project_id}/evidence/remove` | 按 `card_id` 删除证据卡（撤销导入的审阅表或导入） |
+| GET | `/api/projects/{project_id}/evidence/work` | 从论文起草证据卡：进度 |
 | GET | `/api/projects/{project_id}/observations` | 获取所有观测记录 |
 | POST | `/api/projects/{project_id}/observations/import` | 导入历史观测数据 |
 | GET | `/api/projects/{project_id}/trace/{round_id}` | 获取某轮决策追踪 |
@@ -539,13 +546,19 @@
 
 ### `GET /api/projects/{project_id}/evidence`
 
-获取项目中经过审核、用于辅助决策的文献证据卡。仅返回 UI 可见范围和非封禁状态的卡。
+获取项目中经过审核、用于辅助决策的文献证据卡。默认仅返回 UI 可见范围和非封禁状态的卡，字段如下例。
 
 **路径参数**:
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `project_id` | `string` | 项目标识 |
+
+**查询参数**:
+
+| 参数 | 类型 | 说明 |
+|------|------|------|
+| `include_hidden` | `bool` | 默认 `false`。为 `true` 时返回全部卡（包括 `out_of_scope` 和封禁的）及每张卡的全部字段（如 `source_path`），即证据卡文件的完整副本，可作为快照，之后用 `mode: replace` 的导入原样恢复 |
 
 **响应示例**:
 ```json
@@ -593,6 +606,77 @@
 | `transferability_note` | `string` | 可迁移性说明 |
 | `leakage_risk` | `string` | 数据泄露风险级别 |
 | `notes` | `string` | 额外备注 |
+
+---
+
+## 9b. 从论文起草证据卡
+
+命令行 `evidence-prepare` → `evidence-verify` → `evidence-sheet` → 化学家审阅 → `evidence-accept` 的 HTTP 版，供拿不到项目文件夹的调用方使用（FounDryClaw 的 trace-collab 工具）。论文、草稿、审阅表都按内容传；中间文件和命令行一样放在 `<项目>/evidence_work/`，只有审阅表里标了 `accept` 的行才会进入项目的证据卡文件。起草规则见 `trace-lab-skill/references/evidence-drafting.md`。
+
+共同规则：
+- 项目按 handle 指定，不存在时返回 404。
+- 会写入的接口（papers、drafts、sheet、accept、remove）在项目有 ask 正在运行时返回 409，等它结束再调用。
+- 出错时返回 400，`detail` 是一句说明；审阅表和导入的错误是 `{message, problems}`，`problems` 逐行列出问题。
+- 服务器需要 `pdftotext`（poppler，Docker 镜像已装）。查找顺序：环境变量 `PDFTOTEXT`、PATH、Git for Windows 自带的 `<Git>\mingw64\bin\pdftotext.exe`（按 PATH 上的 git 和常见安装目录找），所以装了 Git for Windows 的 Windows 机器从 PowerShell 启动也不用另外设置。都找不到时 papers 返回 400，什么都不存；`PDFTOTEXT` 指向不存在的文件时报错里会写明。
+
+### `POST /api/projects/{project_id}/evidence/papers`
+
+```json
+{"papers": [{"name": "Fe(NO3)3+4-OH-TEMPO-rt.pdf", "content_b64": "<PDF 的 base64>"}]}
+```
+
+- 每次最多 10 篇，每篇不超过 20 MB，内容必须是 PDF（以 `%PDF-` 开头）。
+- PDF 存到 `evidence_work/pdfs/`，随后提取逐页文本、切分阅读包并刷新 `context.json`。
+- 按内容哈希去重：同一篇论文换了文件名再传，返回原来的记录并带 `"already_added": true`；同一请求里重复的那篇标为 `duplicate`。
+- 扫描版 PDF（几乎没有文字层）的 `status` 为 `needs_ocr`，没有阅读包；暂不支持 OCR。读不了的文件 `status` 为 `failed`，带 `error`。
+
+返回：`{"handle", "papers": [{"source_id", "file", "status", "page_count", "doi", "references_from_page", "packets", "note"?, "error"?, "already_added"?}], "ready_count"}`。
+
+### `GET /api/projects/{project_id}/evidence/packets?source_id=<source_id>`
+
+返回 `context`（项目的反应范围、目标、每个设计变量的准确名称和选项、已有证据卡）和该论文的阅读包 `packets: [{"name", "text"}]`，以及论文记录本身。论文不存在返回 404；不是 `ready`（例如 `needs_ocr`）返回 400。
+
+### `POST /api/projects/{project_id}/evidence/drafts`
+
+```json
+{"jsonl": "<每行一个发现的 JSON>", "name": "round1", "mode": "replace"}
+```
+
+写入 `evidence_work/drafts/<name>.jsonl`（`name` 只保留字母、数字和下划线），`mode` 为 `replace`（默认，覆盖同名文件）或 `append`，然后核对 `drafts/` 下的全部草稿。返回与 `evidence-verify --json` 相同的报告：`checked`、`ok`、`rejected`、`duplicate`、`with_warnings`、`by_code`、`unreadable_lines`、逐条的 `records`（`status`、`errors`、`warnings`），另加 `drafts_file`、`mode`。还没有上传论文时返回 400。
+
+### `POST /api/projects/{project_id}/evidence/sheet`
+
+请求体可为空或 `{"force": true}`。用核对通过的草稿生成 `review_sheet.csv`（UTF-8 带 BOM，Excel 直接打开），返回 `{"handle", "sheet_file", "csv", "row_count", "skipped", "with_checks"}`。现有的审阅表里已经填了决定时返回 400，除非 `force`（旧表另存为 `review_sheet_<时间>.csv`）。
+
+### `POST /api/projects/{project_id}/evidence/accept`
+
+```json
+{"sheet_csv": "<化学家填好 decision 列的审阅表全文>"}
+```
+
+把表存为 `evidence_work/review_sheet_uploaded_<时间>.csv`，再按命令行 `evidence-accept` 的规则导入：每条 `accept` 的行先对照原文重新核对（改过的引文必须逐字出现在论文里），任何一行有问题就整张表都不导入（400，`problems` 列出各行）；通过后经严格导入追加到项目证据卡，旧文件自动备份。`decision` 只能是 `accept`、`reject` 或空。
+
+用 Excel 普通“CSV”格式保存的表（中文 Windows 上是 GBK）会把 GBK 没有的字符（`ﬀ`、`ﬁ`、`∼`、`−`、窄空格等）换成 `?`。核对前，TRACE 按 `card_id` 把每个单元格和自己生成的审阅表（当前的和强制重建时保留的旧表）对比，只把恰好落在这些字符位置上的 `?` 换回原字符，研究者自己的改动保持不变；换回过的单元格列在返回的 `restored_cells`（如 `row 3 supporting_excerpt`）里。换不回来的 `?` 让引文对不上时，`problems` 里会提示另存为 CSV UTF-8。
+
+返回：`accepted`、`rejected`、`undecided`、`imported_count`、`card_ids`、`card_count`、`backup_dir`、`uploaded_sheet` 等。同一张卡导入第二次会因 `card_id` 已存在返回 400。撤销这张表：把 `card_ids` 交给下面的 remove。
+
+### `POST /api/projects/{project_id}/evidence/remove`
+
+```json
+{"card_ids": ["fe_no3_3_tempo_kcl_rt_8c3580f9_toluene"]}
+```
+
+按 `card_id` 删除证据卡，用来撤销一张导入的审阅表（accept 返回的 `card_ids`）或一次导入（`POST /evidence/import` 也返回本次加入的 `card_ids`）。只删这些卡，之后加入的卡保留；项目可以删回一张卡都没有（`mode: replace` 的导入不接受空卡组，做不到这一点）。旧的证据卡文件先备份到 `_backups/`，CSV 格式的证据文件会转成 `evidence_cards.jsonl`（同导入）。
+
+- `card_ids` 为空或缺失返回 400；一个都不在项目里返回 400；部分不在的列在 `not_found`，其余照删。重复的 id 只算一次。
+- 返回：`handle`、`removed`、`removed_count`、`not_found`、`card_count`（删除后剩下的卡数）、`removed_cards`（删掉的卡，全部字段，用 `mode: append` 的导入可原样放回）、`evidence_file`、`converted_from`、`backup_dir`。
+- 删掉的从审阅表导入的卡在 `/evidence/work` 里计入 `accepted_removed`。
+
+### `GET /api/projects/{project_id}/evidence/work`
+
+进度：`started`（是否已上传过论文）、`papers`（每篇的状态和阅读包数）、`drafts`（草稿文件和行数）、`verified`（最近一次核对的计数）、`sheet`（当前这一轮审阅表：`file`、行数和 accept / reject / 未填数。研究者的标注在上传的表里，所以有上传过的表时读最近上传的那份；之后又重新生成过审阅表，就读新生成的 `review_sheet.csv`，即新一轮）、`uploaded_sheets`（按上传先后）、`accepted_cards`（从审阅表导入、现在仍在项目里的卡数）、`accepted_removed`（导入过但后来被撤销或替换掉的卡数）。
+
+文件名和备份目录名里的时间都用 TRACE 所在机器的本地时间（Docker 里未设 `TZ` 时就是 UTC）。
 
 ---
 
