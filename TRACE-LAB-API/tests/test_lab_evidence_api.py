@@ -138,6 +138,46 @@ class PaperRoundTripTests(_EvidenceApi):
         self.assertEqual(scanned.status_code, 400)
         self.assertIn("needs_ocr", scanned.json()["detail"])
 
+    def test_digests_pages_and_the_papers_left_to_draft(self):
+        added = self.add_papers(("good.pdf", self.paper), ("scan.pdf", _minimal_pdf(["", ""])))
+        self.assertEqual([item["label"] for item in added["papers"]], ["P1", "P2"])
+        source_id = added["papers"][0]["source_id"]
+
+        digests = self.client.get("/api/projects/ev/evidence/digests")
+        self.assertEqual(digests.status_code, 200, digests.text)
+        body = digests.json()
+        self.assertEqual({item["name"] for item in body["context"]["variables"]}, {"Catalyst", "Solvent", "Base"})
+        ready, scanned = body["papers"]
+        self.assertTrue(ready["digest"].startswith(f"=== PAPER P1 | source_id {source_id} ==="))
+        self.assertIn("87% yield", ready["digest"])
+        self.assertEqual(ready["drafting"], "not_drafted")
+        self.assertNotIn("digest", scanned, "a scanned paper has no text to digest")
+        self.assertTrue((self.work / "digests" / f"{source_id}.txt").exists())
+
+        one = self.client.get("/api/projects/ev/evidence/digests", params={"source_ids": "p1"}).json()
+        self.assertEqual([item["source_id"] for item in one["papers"]], [source_id])
+        missing = self.client.get("/api/projects/ev/evidence/digests", params={"source_ids": "P1,P7"})
+        self.assertEqual(missing.status_code, 404)
+        self.assertIn("`P7`", missing.json()["detail"])
+
+        page = self.client.get("/api/projects/ev/evidence/page", params={"source_id": "P1", "page": 2})
+        self.assertEqual(page.status_code, 200, page.text)
+        self.assertEqual((page.json()["source_id"], page.json()["label"]), (source_id, "P1"))
+        self.assertIn("page 2 of 2", page.json()["text"])
+        self.assertIn("87% yield", page.json()["text"])
+        self.assertEqual(self.client.get("/api/projects/ev/evidence/page", params={"source_id": "P1", "page": 3}).status_code, 400)
+        self.assertEqual(self.client.get("/api/projects/ev/evidence/page", params={"source_id": "P2", "page": 1}).status_code, 400)
+        self.assertEqual(self.client.get("/api/projects/ev/evidence/page", params={"source_id": "P9", "page": 1}).status_code, 404)
+
+        self.assertEqual(self.client.get("/api/projects/ev/evidence/work").json()["not_drafted"], ["P1"])
+        report = self.post("drafts", {"jsonl": json.dumps({"source_id": "P1", "no_findings": "Only a solvent screen."})})
+        self.assertEqual(report.status_code, 200, report.text)
+        self.assertEqual((report.json()["no_findings"], report.json()["rejected"]), (1, 0))
+        status = self.client.get("/api/projects/ev/evidence/work").json()
+        self.assertEqual(status["not_drafted"], [])
+        self.assertEqual([paper["drafting"] for paper in status["papers"]], ["no_findings", "not_drafted"])
+        self.assertEqual(status["verified"]["skipped"], 1)
+
     def test_same_paper_twice_in_one_request_is_stored_once(self):
         result = self.add_papers(("a.pdf", self.paper), ("b.pdf", self.paper))
         statuses = [item["status"] for item in result["papers"]]
@@ -364,7 +404,8 @@ class PaperUploadRuleTests(_EvidenceApi):
         self.assertEqual(status.status_code, 200, status.text)
         self.assertEqual(
             status.json(),
-            {"handle": "ev", "started": False, "papers": [], "drafts": [], "verified": None, "sheet": None,
+            {"handle": "ev", "started": False, "papers": [], "not_drafted": [], "drafts": [], "verified": None,
+             "sheet": None,
              "uploaded_sheets": [], "accepted_cards": 0, "accepted_removed": 0},
         )
 

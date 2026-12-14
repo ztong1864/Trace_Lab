@@ -600,6 +600,68 @@ class LabBOService:
             "packets": packets,
         }
 
+    def evidence_digests(self, project_id_or_dir: str | Path, *, source_ids: Any = None) -> dict[str, Any]:
+        """The project's context.json and the digest of each ready paper (all of them, or the source_ids / labels
+        given): abstract, table rows and notes, condition and yield sentences, at most about 9000 characters each.
+        A digest is what a drafter reads instead of the whole paper, so many papers fit in one go."""
+        from chem_agent_bo.lab import literature
+
+        project = self._evidence_project(project_id_or_dir)
+        base = literature.work_dir(project.project_dir)
+        context_path = base / "context.json"
+        if not context_path.exists():
+            raise literature.LiteratureError("No papers have been added to this project yet; add papers first.")
+        wanted = source_ids.split(",") if isinstance(source_ids, str) else list(source_ids or [])
+        wanted = [str(item).strip() for item in wanted if str(item).strip()]
+        records = literature.read_manifest(project.project_dir)
+        if wanted:
+            chosen, missing = [], []
+            for value in wanted:
+                record = literature.find_source(project.project_dir, value)
+                if record is None:
+                    missing.append(value)
+                elif record["source_id"] not in {item["source_id"] for item in chosen}:
+                    chosen.append(record)
+            if missing:
+                raise FileNotFoundError(f"No paper {', '.join(f'`{item}`' for item in missing)} in this project's "
+                                        "evidence work; add the paper first.")
+            records = chosen
+        progress = literature.drafting_progress(project.project_dir)
+        papers = []
+        for record in records:
+            item = {key: value for key, value in _slim_paper_record(record).items() if key != "packets"}
+            item["drafting"] = progress.get(record["source_id"], "not_drafted")
+            if record.get("status") == "ready":
+                item["digest"] = literature.paper_digest_text(project.project_dir, record["source_id"])
+            papers.append(item)
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "context": json.loads(context_path.read_text(encoding="utf-8")),
+            "papers": papers,
+        }
+
+    def evidence_page(self, project_id_or_dir: str | Path, *, source_id: str, page: Any) -> dict[str, Any]:
+        """Every table row and sentence of one page of a paper (by source_id or label), for what a digest leaves out."""
+        from chem_agent_bo.lab import literature
+
+        project = self._evidence_project(project_id_or_dir)
+        record = literature.find_source(project.project_dir, source_id)
+        if record is None:
+            raise FileNotFoundError(f"No paper `{source_id}` in this project's evidence work; add the paper first.")
+        if record.get("status") != "ready":
+            raise ValueError(f"Paper `{source_id}` has status {record.get('status')} and no text.")
+        try:
+            number = int(page)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"page must be a page number, not `{page}`.") from exc
+        return {
+            "handle": self.handle_for(project.project_dir),
+            "source_id": record["source_id"],
+            "label": record.get("label"),
+            "page": number,
+            "text": literature.paper_page_view(project.project_dir, record["source_id"], number),
+        }
+
     def submit_evidence_drafts(
         self,
         project_id_or_dir: str | Path,
@@ -675,9 +737,11 @@ class LabBOService:
 
         project = self._evidence_project(project_id_or_dir)
         base = literature.work_dir(project.project_dir)
+        progress = literature.drafting_progress(project.project_dir) if (base / "drafts").is_dir() else {}
         papers = [
             {key: value for key, value in _slim_paper_record(record).items() if key != "packets"}
-            | {"packet_count": len(record.get("packets") or [])}
+            | {"packet_count": len(record.get("packets") or []),
+               "drafting": progress.get(record["source_id"], "not_drafted")}
             for record in literature.read_manifest(project.project_dir)
         ]
         drafts = [
@@ -688,7 +752,7 @@ class LabBOService:
         verified = None
         if verified_records:
             verified = {"checked": len(verified_records)}
-            for status in ("ok", "rejected", "duplicate"):
+            for status in ("ok", "rejected", "duplicate", "skipped"):
                 verified[status] = sum(1 for item in verified_records if item.get("status") == status)
         # The chemist's decisions are in the sheet they uploaded, not in the one TRACE built; a sheet built after
         # the last upload starts a new round, so its (empty) decisions are the current ones.
@@ -715,6 +779,9 @@ class LabBOService:
             "handle": self.handle_for(project.project_dir),
             "started": (base / "context.json").exists(),
             "papers": papers,
+            # Ready papers with no draft line yet (in the order they were added): what "continue" drafts next.
+            "not_drafted": [paper.get("label") or paper["source_id"] for paper in papers
+                            if paper.get("status") == "ready" and paper["drafting"] == "not_drafted"],
             "drafts": drafts,
             "verified": verified,
             "sheet": sheet,
@@ -3376,7 +3443,8 @@ def _paper_file_name(name: Any, index: int) -> str:
 
 def _slim_paper_record(record: dict[str, Any]) -> dict[str, Any]:
     """A paper's manifest record without the server-side path and hash."""
-    keys = ("source_id", "file", "status", "page_count", "doi", "references_from_page", "packets", "note", "error")
+    keys = ("source_id", "label", "file", "status", "title", "page_count", "doi", "references_from_page", "tables",
+            "readable_tables", "packets", "note", "error")
     return {key: record[key] for key in keys if key in record}
 
 

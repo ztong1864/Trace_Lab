@@ -204,6 +204,16 @@ def create_app(projects_root: str | Path):
         """The project's drafting context and the reading packets of one prepared paper."""
         return _evidence_call(service.evidence_packets, project_id, source_id=source_id)
 
+    @app.get("/api/projects/{project_id}/evidence/digests")
+    def evidence_digests(project_id: str, source_ids: str = "") -> dict[str, Any]:
+        """The drafting context and each ready paper's digest (all papers, or comma-separated source_ids / labels)."""
+        return _evidence_call(service.evidence_digests, project_id, source_ids=source_ids)
+
+    @app.get("/api/projects/{project_id}/evidence/page")
+    def evidence_page(project_id: str, source_id: str = "", page: int = 0) -> dict[str, Any]:
+        """Every table row and sentence of one page of a paper (source_id or label such as P2)."""
+        return _evidence_call(service.evidence_page, project_id, source_id=source_id, page=page)
+
     @app.post("/api/projects/{project_id}/evidence/drafts")
     def submit_evidence_drafts(project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Save drafted findings ({jsonl, name, mode: replace|append}) and check every draft against the papers."""

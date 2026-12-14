@@ -148,11 +148,19 @@ def parse_args() -> argparse.Namespace:
 
     prepare_parser = subparsers.add_parser(
         "evidence-prepare",
-        help="Extract page text from papers and write the drafting packets and project context.",
+        help="Extract page text from papers and write their digests, drafting packets and the project context.",
     )
     prepare_parser.add_argument("--project-dir", required=True)
     prepare_parser.add_argument("--pdf-dir", action="append", default=[], help="Folder with PDFs (repeatable).")
     prepare_parser.add_argument("--pdf", action="append", default=[], help="One PDF file (repeatable).")
+
+    page_parser = subparsers.add_parser(
+        "evidence-page",
+        help="Print every table row and sentence of one page of a prepared paper (what its digest leaves out).",
+    )
+    page_parser.add_argument("--project-dir", required=True)
+    page_parser.add_argument("--source", required=True, help="The paper's label (P2) or source_id.")
+    page_parser.add_argument("--page", required=True, type=int)
 
     verify_parser = subparsers.add_parser(
         "evidence-verify",
@@ -341,6 +349,14 @@ def main() -> None:
             raise SystemExit(str(exc)) from exc
         _print_prepare_result(result)
         return
+    if args.command == "evidence-page":
+        from chem_agent_bo.lab.literature import LiteratureError, paper_page_view
+
+        try:
+            print(paper_page_view(service.project_path(args.project_dir), args.source, args.page))
+        except LiteratureError as exc:
+            raise SystemExit(str(exc)) from exc
+        return
     if args.command == "evidence-verify":
         from chem_agent_bo.lab.literature import LiteratureError, verify_drafts
 
@@ -410,16 +426,22 @@ def main() -> None:
 def _print_verify_report(report: dict[str, Any]) -> None:
     print(
         f"Checked {report['checked']} draft(s): {report['ok']} ok ({report['with_warnings']} with warnings), "
-        f"{report['rejected']} rejected, {report['duplicate']} duplicate.\n"
+        f"{report['rejected']} rejected, {report['duplicate']} duplicate, "
+        f"{report.get('no_findings', 0)} paper(s) with no findings.\n"
     )
     for item in report["unreadable_lines"]:
         print(f"  UNREADABLE {item['file']} line {item['line']}: {item['message']}")
     for record in report["records"]:
         if record["status"] == "ok" and not record["warnings"]:
             continue
+        if record["status"] == "skipped":
+            print(f"NO FINDINGS {record['source_id']}: {record.get('no_findings')}")
+            continue
         print(f"{record['status'].upper():<9} {record['card_id'] or '(no id)'}")
         for item in record["errors"]:
             print(f"    error   [{item['code']}] {item['message']}")
+            if item.get("hint"):
+                print(f"            why: {item['hint']}")
         for item in record["warnings"]:
             print(f"    warning [{item['code']}] {item['message']}")
     if report["by_code"]:
@@ -434,10 +456,16 @@ def _print_prepare_result(result: dict[str, Any]) -> None:
         if item["status"] == "ready":
             pages = f"{item['page_count']} page(s)"
             refs = f", references from page {item['references_from_page']}" if item["references_from_page"] else ""
-            print(f"  ready      {item['source_id']}  {pages}{refs}, {len(item['packets'])} packet(s), doi {item['doi'] or '-'}")
+            tables = f", {item.get('tables', 0)} table(s) ({item.get('readable_tables', 0)} rebuilt)"
+            print(f"  ready      {item.get('label', '?'):<4} {item['source_id']}  {pages}{refs}{tables}, doi {item['doi'] or '-'}")
+            if item.get("title"):
+                print(f"             {item['title'][:100]}")
         else:
             print(f"  {item['status']:<10} {item['file']}: {item.get('note') or item.get('error', '')}")
-    print(f"\n{result['ready_count']} of {len(result['sources'])} paper(s) ready to draft from (packets/ folder).")
+    print(
+        f"\n{result['ready_count']} of {len(result['sources'])} paper(s) ready to draft from "
+        "(digests/ folder; evidence-page shows a whole page)."
+    )
 
 
 def _print_evidence_preview(preview: dict[str, Any]) -> None:

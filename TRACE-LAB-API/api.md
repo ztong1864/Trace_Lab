@@ -24,6 +24,8 @@
 | GET | `/api/projects/{project_id}/evidence` | 获取证据卡 |
 | POST | `/api/projects/{project_id}/evidence/papers` | 从论文起草证据卡：上传 PDF，提取文本和阅读包 |
 | GET | `/api/projects/{project_id}/evidence/packets` | 从论文起草证据卡：取起草上下文和某篇论文的阅读包 |
+| GET | `/api/projects/{project_id}/evidence/digests` | 从论文起草证据卡：取起草上下文和论文摘要（一次多篇） |
+| GET | `/api/projects/{project_id}/evidence/page` | 从论文起草证据卡：某篇论文一页的全部表格行和句子 |
 | POST | `/api/projects/{project_id}/evidence/drafts` | 从论文起草证据卡：提交草稿并逐条核对 |
 | POST | `/api/projects/{project_id}/evidence/sheet` | 从论文起草证据卡：生成审阅表 |
 | POST | `/api/projects/{project_id}/evidence/accept` | 从论文起草证据卡：按填好的审阅表导入 |
@@ -626,15 +628,32 @@
 ```
 
 - 每次最多 10 篇，每篇不超过 20 MB，内容必须是 PDF（以 `%PDF-` 开头）。
-- PDF 存到 `evidence_work/pdfs/`，随后提取逐页文本、切分阅读包并刷新 `context.json`。
+- PDF 存到 `evidence_work/pdfs/`，随后提取逐页文本、重建表格行、写摘要（`evidence_work/digests/<source_id>.txt`）、切分阅读包并刷新 `context.json`。
+- 每篇论文按加入顺序得到项目内的编号 `label`（`P1`、`P2`……，重新加入时不变）；草稿、`digests`、`page` 里都可以用编号代替 `source_id`。
 - 按内容哈希去重：同一篇论文换了文件名再传，返回原来的记录并带 `"already_added": true`；同一请求里重复的那篇标为 `duplicate`。
 - 扫描版 PDF（几乎没有文字层）的 `status` 为 `needs_ocr`，没有阅读包；暂不支持 OCR。读不了的文件 `status` 为 `failed`，带 `error`。
 
-返回：`{"handle", "papers": [{"source_id", "file", "status", "page_count", "doi", "references_from_page", "packets", "note"?, "error"?, "already_added"?}], "ready_count"}`。
+返回：`{"handle", "papers": [{"source_id", "label", "file", "status", "title", "page_count", "doi", "references_from_page", "tables", "readable_tables", "packets", "note"?, "error"?, "already_added"?}], "ready_count"}`。`title` 是从第 1 页猜的标题（pdftotext 不给字号，可能猜错或为空），`tables` 是找到的 `Table N` 表格数，`readable_tables` 是其中按行重建可靠的（至少 3 个编号行）。
 
 ### `GET /api/projects/{project_id}/evidence/packets?source_id=<source_id>`
 
 返回 `context`（项目的反应范围、目标、每个设计变量的准确名称和选项、已有证据卡）和该论文的阅读包 `packets: [{"name", "text"}]`，以及论文记录本身。论文不存在返回 404；不是 `ready`（例如 `needs_ocr`）返回 400。
+
+### `GET /api/projects/{project_id}/evidence/digests?source_ids=<P1,P2,...>`
+
+返回 `context`（同上）和 `papers`：每篇的记录（同上，不含 `packets`）、`drafting`（`drafted` 有发现行、`no_findings` 只有一行 `no_findings`、`not_drafted` 还没有任何草稿行），`ready` 的论文还有 `digest`。`source_ids` 用逗号分隔，可写编号或 `source_id`，省略时给全部论文；有不认识的返回 404。
+
+摘要是起草时代替全文读的文本，每篇不超过约 9000 字符，由 `chem_agent_bo/lab/paper_digest.py` 用 pdftotext 的两种输出（`-layout` 版面和阅读顺序）生成，不调用模型：
+- 头部 `=== PAPER P3 | source_id … ===`、文件名、页数（参考文献从哪页起，之后的页不收）、DOI、猜的标题。
+- `-- abstract --`：第 1 页的摘要段。
+- `-- tables --`：每个 `Table N` 标题下的行，单元格用 ` | ` 连接（`[p2 row] 7 | 10 | Toluene | 87 (81c)`），表注为 `[p2 note]`；两栏排版的页先找两栏之间的空白列，只取表格所在那一栏。重建不可靠的表只写一行指引 `see: evidence_page P3 4`；表格是图片、只有表注时写表注。
+- `-- condition / yield sentences --`：正文里带条件或产率的句子（`[p3]`），提到优化/标准条件的标 `★` 排在前面；放不下的按页列出，指向 `evidence_page`。
+
+核对引文时，表格行（含标题行和表注）是和版面、阅读顺序并列的第三种文字（`rows`）：一条引文的各段必须在同一页、同一种文字里，所以表格行和正文句子不能用 `...` 拼在一条引文里。
+
+### `GET /api/projects/{project_id}/evidence/page?source_id=<P3>&page=<N>`
+
+返回 `{"handle", "source_id", "label", "page", "text"}`：这一页的全部表格行、表注和句子，每行带前缀，最多约 12000 字符。论文不存在 404；不是 `ready` 或页码超出范围 400。
 
 ### `POST /api/projects/{project_id}/evidence/drafts`
 
@@ -642,11 +661,16 @@
 {"jsonl": "<每行一个发现的 JSON>", "name": "round1", "mode": "replace"}
 ```
 
-写入 `evidence_work/drafts/<name>.jsonl`（`name` 只保留字母、数字和下划线），`mode` 为 `replace`（默认，覆盖同名文件）或 `append`，然后核对 `drafts/` 下的全部草稿。返回与 `evidence-verify --json` 相同的报告：`checked`、`ok`、`rejected`、`duplicate`、`with_warnings`、`by_code`、`unreadable_lines`、逐条的 `records`（`status`、`errors`、`warnings`），另加 `drafts_file`、`mode`。还没有上传论文时返回 400。
+写入 `evidence_work/drafts/<name>.jsonl`（`name` 只保留字母、数字和下划线），`mode` 为 `replace`（默认，覆盖同名文件）或 `append`，然后核对 `drafts/` 下的全部草稿。返回与 `evidence-verify --json` 相同的报告：`checked`、`ok`、`rejected`、`duplicate`、`no_findings`、`with_warnings`、`by_code`、`unreadable_lines`、逐条的 `records`（`status`、`errors`、`warnings`），另加 `drafts_file`、`mode`。还没有上传论文时返回 400。
+
+- `source_id` 可以写编号（`P3`），核对时换成真正的 `source_id`。
+- `{"source_id": "P3", "no_findings": "<原因>"}` 一行表示这篇论文读过、没有可用的发现：记为 `skipped`（计入 `no_findings`，不进审阅表）；编号不认识时 `rejected`（`unknown_source`）。
+- 引文核对前先改掉不影响字词的小毛病：`...` 前多打的句号（`air....Without`）、某一段首尾多加的句号、漏掉的引用编号（`(Scheme 12). In contrast` 对 `(Scheme 12).26 In contrast`）和括号旁的空格；改后必须逐字找到，否则按原样核对。
+- `quote_not_found` 在各段都能在论文里找到时带 `hint`：各段不在同一页，或在同一页但一段是表格行、一段是正文句子。
 
 ### `POST /api/projects/{project_id}/evidence/sheet`
 
-请求体可为空或 `{"force": true}`。用核对通过的草稿生成 `review_sheet.csv`（UTF-8 带 BOM，Excel 直接打开），返回 `{"handle", "sheet_file", "csv", "row_count", "skipped", "with_checks"}`。现有的审阅表里已经填了决定时返回 400，除非 `force`（旧表另存为 `review_sheet_<时间>.csv`）。
+请求体可为空或 `{"force": true}`。用核对通过的草稿生成 `review_sheet.csv`（UTF-8 带 BOM，Excel 直接打开），返回 `{"handle", "sheet_file", "csv", "row_count", "skipped", "with_checks"}`（`skipped` 是被拒和重复的草稿数，不含 `no_findings` 行）。现有的审阅表里已经填了决定时返回 400，除非 `force`（旧表另存为 `review_sheet_<时间>.csv`）。
 
 ### `POST /api/projects/{project_id}/evidence/accept`
 
@@ -674,7 +698,7 @@
 
 ### `GET /api/projects/{project_id}/evidence/work`
 
-进度：`started`（是否已上传过论文）、`papers`（每篇的状态和阅读包数）、`drafts`（草稿文件和行数）、`verified`（最近一次核对的计数）、`sheet`（当前这一轮审阅表：`file`、行数和 accept / reject / 未填数。研究者的标注在上传的表里，所以有上传过的表时读最近上传的那份；之后又重新生成过审阅表，就读新生成的 `review_sheet.csv`，即新一轮）、`uploaded_sheets`（按上传先后）、`accepted_cards`（从审阅表导入、现在仍在项目里的卡数）、`accepted_removed`（导入过但后来被撤销或替换掉的卡数）。
+进度：`started`（是否已上传过论文）、`papers`（每篇的编号、状态、阅读包数和 `drafting`）、`not_drafted`（还没有任何草稿行的 `ready` 论文的编号）、`drafts`（草稿文件和行数）、`verified`（最近一次核对的计数，含 `skipped` = `no_findings` 行）、`sheet`（当前这一轮审阅表：`file`、行数和 accept / reject / 未填数。研究者的标注在上传的表里，所以有上传过的表时读最近上传的那份；之后又重新生成过审阅表，就读新生成的 `review_sheet.csv`，即新一轮）、`uploaded_sheets`（按上传先后）、`accepted_cards`（从审阅表导入、现在仍在项目里的卡数）、`accepted_removed`（导入过但后来被撤销或替换掉的卡数）。
 
 文件名和备份目录名里的时间都用 TRACE 所在机器的本地时间（Docker 里未设 `TZ` 时就是 UTC）。
 

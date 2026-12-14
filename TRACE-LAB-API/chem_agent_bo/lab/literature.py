@@ -30,6 +30,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from chem_agent_bo.lab import paper_digest
 from chem_agent_bo.lab.evidence import LAB_EVIDENCE_TARGET_NODES, EvidenceStore
 from chem_agent_bo.lab.project import LabProject
 
@@ -40,10 +41,6 @@ MIN_CHARS_PER_PAGE = 200
 MAX_OPTIONS_IN_CONTEXT = 300
 
 _DOI = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.IGNORECASE)
-_REFERENCES_HEADING = re.compile(
-    r"^\s*(references?|references and notes|notes and references|literature cited|bibliography)\s*$",
-    re.IGNORECASE | re.MULTILINE,
-)
 
 
 class LiteratureError(ValueError):
@@ -143,11 +140,9 @@ def guess_doi(pages: list[str]) -> str:
 
 
 def references_start_page(pages: list[str]) -> int | None:
-    """1-based page where a References heading first appears after the first page, if any."""
-    for number, page in enumerate(pages, start=1):
-        if number > 1 and _REFERENCES_HEADING.search(page):
-            return number
-    return None
+    """1-based page of the last References heading after the first page, if any (see paper_digest: a review's
+    table of contents lists `References` on page 2, and the first heading would cut the whole review)."""
+    return paper_digest.references_start_page(pages)
 
 
 def prepare_sources(
@@ -167,6 +162,7 @@ def prepare_sources(
     (base / "text").mkdir(parents=True, exist_ok=True)
     (base / "packets").mkdir(exist_ok=True)
     (base / "drafts").mkdir(exist_ok=True)
+    (base / "digests").mkdir(exist_ok=True)
     manifest = {item["source_id"]: item for item in read_manifest(project.project_dir)}
     results = []
     for raw in pdf_paths:
@@ -176,7 +172,12 @@ def prepare_sources(
         except LiteratureError as exc:
             record = {"file": path.name, "path": str(path.resolve()), "status": "failed", "error": str(exc)}
         else:
+            texts = record.pop("_texts", None)
+            # A paper keeps its label (P1, P2, ...) when it is prepared again; a new one gets the next number.
+            record["label"] = (manifest.get(record["source_id"]) or {}).get("label") or _next_label(manifest.values())
             manifest[record["source_id"]] = record
+            if texts is not None:
+                _write_digest(base, record, texts)
         results.append(record)
     _write_jsonl(base / "sources.jsonl", list(manifest.values()))
     context_path = write_context(project.project_dir)
@@ -195,7 +196,8 @@ def _prepare_one(base: Path, path: Path, *, pages_per_packet: int) -> dict[str, 
     sha = file_sha256(path)
     source_id = source_id_for(path, sha)
     characters = sum(len(page.strip()) for page in pages)
-    references_from = references_start_page(pages)
+    # The reading order has the heading on a line of its own; in the column layout the other column runs beside it.
+    references_from = references_start_page(reading) or references_start_page(pages)
     record: dict[str, Any] = {
         "source_id": source_id,
         "file": path.name,
@@ -212,9 +214,15 @@ def _prepare_one(base: Path, path: Path, *, pages_per_packet: int) -> dict[str, 
         record["note"] = "Almost no text was found; this looks like a scanned PDF. Run OCR first."
         return record
     record["status"] = "ready"
+    texts = paper_digest.page_texts(pages, reading, references_from=references_from)
+    record["title"] = texts["title"]
+    record["tables"] = len(texts["tables"])
+    record["readable_tables"] = sum(1 for table in texts["tables"] if table["reliable"])
+    record["_texts"] = texts
     (base / "text" / f"{source_id}.json").write_text(
         json.dumps(
-            {"source_id": source_id, "file": path.name, "sha256": sha, "pages": pages, "pages_reading": reading},
+            {"source_id": source_id, "file": path.name, "sha256": sha, "pages": pages, "pages_reading": reading,
+             "pages_rows": texts["rows"], "tables": texts["tables"], "title": texts["title"]},
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -304,17 +312,95 @@ def _prompt_card_chars(project_dir: Path, agent_config_path: str) -> int:
 
 
 def read_manifest(project_dir: str | Path) -> list[dict[str, Any]]:
-    return _read_jsonl(work_dir(project_dir) / "sources.jsonl")
+    """The project's papers in the order they were added, each with its label (P1, P2, ...)."""
+    return _with_labels(_read_jsonl(work_dir(project_dir) / "sources.jsonl"))
 
 
-def load_page_texts(project_dir: str | Path, source_id: str) -> dict[str, list[str]]:
-    """Both extractions of a paper: `layout` (table columns) and `reading` (prose order)."""
+_LABEL = re.compile(r"P(\d+)")
+
+
+def _next_label(records: Any) -> str:
+    numbers = [int(match.group(1)) for item in records for match in [_LABEL.fullmatch(str(item.get("label") or ""))] if match]
+    return f"P{max(numbers, default=0) + 1}"
+
+
+def _with_labels(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Papers prepared before labels existed get the next free numbers, in manifest order (the same each time)."""
+    for record in records:
+        if not record.get("label"):
+            record["label"] = _next_label(records)
+    return records
+
+
+def find_source(project_dir: str | Path, value: Any) -> dict[str, Any] | None:
+    """A paper's manifest record by its source_id or its label (`P2`, `p2`)."""
+    wanted = str(value or "").strip()
+    for record in read_manifest(project_dir):
+        if wanted == record["source_id"] or wanted.upper() == str(record.get("label") or "").upper():
+            return record
+    return None
+
+
+def _stored_text(project_dir: str | Path, source_id: str) -> dict[str, Any]:
     path = work_dir(project_dir) / "text" / f"{source_id}.json"
     if not path.exists():
         raise LiteratureError(f"No extracted text for source `{source_id}`; run evidence-prepare first.")
-    stored = json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def paper_texts(project_dir: str | Path, source_id: str, record: dict[str, Any] | None = None) -> dict[str, Any]:
+    """What a digest and a page view are built from (paper_digest.page_texts). Papers prepared before the `rows`
+    variant existed get their tables rebuilt from the stored layout text."""
+    stored = _stored_text(project_dir, source_id)
+    record = record or find_source(project_dir, source_id) or {}
     layout = list(stored["pages"])
-    return {"layout": layout, "reading": list(stored.get("pages_reading") or layout)}
+    reading = list(stored.get("pages_reading") or layout)
+    references_from = record.get("references_from_page")
+    if "pages_rows" in stored and "tables" in stored:
+        return {"reading": reading, "layout": layout, "rows": list(stored["pages_rows"]), "tables": stored["tables"],
+                "references_from_page": references_from, "title": stored.get("title", "")}
+    return paper_digest.page_texts(layout, reading, references_from=references_from)
+
+
+def load_page_texts(project_dir: str | Path, source_id: str) -> dict[str, list[str]]:
+    """Every text variant of a paper a quote is looked for in: `layout` (table columns), `reading` (prose order)
+    and `rows` (tables rebuilt one row per line, as digests show them)."""
+    texts = paper_texts(project_dir, source_id, record={})
+    return {"layout": texts["layout"], "reading": texts["reading"], "rows": texts["rows"]}
+
+
+def _page_hint(record: dict[str, Any]) -> str:
+    return f"evidence_page {record.get('label') or record['source_id']}"
+
+
+def _write_digest(base: Path, record: dict[str, Any], texts: dict[str, Any]) -> str:
+    digest = paper_digest.paper_digest(record, texts, page_hint=_page_hint(record))
+    (base / "digests").mkdir(parents=True, exist_ok=True)
+    (base / "digests" / f"{record['source_id']}.txt").write_text(digest + "\n", encoding="utf-8")
+    return digest
+
+
+def paper_digest_text(project_dir: str | Path, source_id: str) -> str:
+    """One paper's digest (abstract, tables, condition and yield sentences), built once and kept in digests/."""
+    record = find_source(project_dir, source_id)
+    if record is None:
+        raise LiteratureError(f"No paper `{source_id}` in this project's evidence work.")
+    path = work_dir(project_dir) / "digests" / f"{record['source_id']}.txt"
+    if path.exists():
+        return path.read_text(encoding="utf-8").rstrip("\n")
+    return _write_digest(work_dir(project_dir), record, paper_texts(project_dir, record["source_id"], record))
+
+
+def paper_page_view(project_dir: str | Path, source_id: str, page: int) -> str:
+    """Every table row and sentence of one page, for what a digest leaves out."""
+    record = find_source(project_dir, source_id)
+    if record is None:
+        raise LiteratureError(f"No paper `{source_id}` in this project's evidence work.")
+    texts = paper_texts(project_dir, record["source_id"], record)
+    try:
+        return paper_digest.page_view(texts, int(page), label=f"{record.get('label')} ({record['source_id']})")
+    except ValueError as exc:  # no such page
+        raise LiteratureError(str(exc)) from exc
 
 
 def load_pages(project_dir: str | Path, source_id: str) -> list[str]:
@@ -563,7 +649,7 @@ def check_draft(
         if located is None:
             found.error(
                 "quote_not_found",
-                "The quote was not found in the paper's text (checked every page, both text layouts). "
+                "The quote was not found in the paper's text (checked every page, every text layout). "
                 "Quote the paper word for word.",
             )
         else:
@@ -715,27 +801,38 @@ def verify_drafts(project_dir: str | Path) -> dict[str, Any]:
     if not context_path.exists():
         raise LiteratureError("No evidence_work/context.json; run evidence-prepare first.")
     context = json.loads(context_path.read_text(encoding="utf-8"))
-    ready = {item["source_id"] for item in read_manifest(project.project_dir) if item.get("status") == "ready"}
+    manifest = read_manifest(project.project_dir)
+    ready = {item["source_id"] for item in manifest if item.get("status") == "ready"}
+    labels = {str(item["label"]).upper(): item["source_id"] for item in manifest}
     store = EvidenceStore.load(project.evidence_path)
     taken = {card.card_id for card in store.cards}
     existing_excerpts = [normalize_text(card.supporting_excerpt) for card in store.cards]
-    dois = {item["source_id"]: item.get("doi", "") for item in read_manifest(project.project_dir)}
+    dois = {item["source_id"]: item.get("doi", "") for item in manifest}
     drafts, unreadable = read_drafts(project.project_dir)
     text_cache: dict[str, dict[str, list[str]] | None] = {}
     seen: dict[tuple[str, str], str] = {}
     records = []
     for draft in drafts:
         source_id = str(draft.get("source_id") or "").strip()
+        source_id = labels.get(source_id.upper(), source_id)  # a digest names its paper P2 as well as by source_id
+        draft = {**draft, "source_id": source_id}
+        if _is_no_findings(draft):
+            records.append(_no_findings_record(draft, known=source_id in dois))
+            continue
         if source_id not in text_cache:
             text_cache[source_id] = load_page_texts(project.project_dir, source_id) if source_id in ready else None
+        texts = text_cache[source_id]
+        if texts and isinstance(draft.get("quote"), str):
+            draft["quote"] = tidy_quote(draft["quote"], texts)
         record = check_draft(
             draft,
-            texts=text_cache[source_id],
+            texts=texts,
             context=context,
             taken_card_ids=taken,
             existing_excerpts=existing_excerpts,
             same_paper_card_ids=cards_citing(store, dois.get(source_id, "")),
         )
+        explain_quote_not_found(record, texts)
         key = (record["source_id"], record["finding_id"])
         if record["finding_id"] and key in seen:
             record["errors"].append(
@@ -754,11 +851,145 @@ def verify_drafts(project_dir: str | Path) -> dict[str, Any]:
         "ok": sum(item["status"] == "ok" for item in records),
         "rejected": sum(item["status"] == "rejected" for item in records),
         "duplicate": sum(item["status"] == "duplicate" for item in records),
+        "no_findings": sum(item["status"] == "skipped" for item in records),
         "with_warnings": sum(bool(item["warnings"]) for item in records if item["status"] == "ok"),
         "unreadable_lines": unreadable,
         "by_code": dict(by_code.most_common()),
         "records": records,
     }
+
+
+def drafting_progress(project_dir: str | Path) -> dict[str, str]:
+    """source_id -> `drafted` (it has finding lines) or `no_findings` (only a no_findings line), from the draft files.
+    Papers missing here have not been drafted yet."""
+    labels = {str(item["label"]).upper(): item["source_id"] for item in read_manifest(project_dir)}
+    progress: dict[str, str] = {}
+    for draft in read_drafts(project_dir)[0]:
+        source_id = str(draft.get("source_id") or "").strip()
+        source_id = labels.get(source_id.upper(), source_id)
+        if _is_no_findings(draft):
+            progress.setdefault(source_id, "no_findings")
+        else:
+            progress[source_id] = "drafted"
+    return progress
+
+
+def _is_no_findings(draft: dict[str, Any]) -> bool:
+    """`{"source_id": "P3", "no_findings": "why"}`: the paper was read and holds nothing for the project."""
+    return draft.get("no_findings") not in (None, "", False) and not str(draft.get("quote") or "").strip()
+
+
+def _no_findings_record(draft: dict[str, Any], *, known: bool) -> dict[str, Any]:
+    reason = draft["no_findings"]
+    record = {**draft, "finding_id": "", "card_id": "", "status": "skipped", "errors": [], "warnings": [],
+              "no_findings": reason if isinstance(reason, str) else "no reason given"}
+    if not known:
+        record["status"] = "rejected"
+        record["errors"] = [{"code": "unknown_source",
+                             "message": f"Source `{draft['source_id']}` is not a paper of this project."}]
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Small slips in a quote, and why a quote was not found
+# ---------------------------------------------------------------------------
+
+_RUN_ON_ELLIPSIS = re.compile(r"\.{4,}")  # `air....Without`: a sentence period run into the `...`
+_ELLIPSIS_SPLIT = re.compile(f"({_ELLIPSIS.pattern})")
+# A reference number the quote left out after a period, comma or bracket: `(Scheme 12).26 In contrast`.
+_LEFT_OUT_CITATION = r"(?:\d{1,3}(?:\s*[,-]\s*\d{1,3})*)?"
+
+
+def _loose_pattern(piece: str) -> re.Pattern[str] | None:
+    """The piece's words and digits as they are, with the spacing around brackets and punctuation free (the PDF
+    has `( S )- 2a` where a quote writes `(S)- 2a`) and room for a left-out reference number after punctuation."""
+    tokens = re.findall(r"\w+|[^\w\s]", paper_digest.display_text(piece))
+    if len(tokens) < 4:
+        return None
+    parts = [re.escape(tokens[0])]
+    for before, token in zip(tokens, tokens[1:]):
+        if before[-1].isalnum() or before[-1] == "_":
+            parts.append(r"\s+" if token[0].isalnum() or token[0] == "_" else r"\s*")
+        else:
+            parts.append(rf"\s*{_LEFT_OUT_CITATION}\s*" if before in ".,;)]" else r"\s*")
+        parts.append(re.escape(token))
+    return re.compile("".join(parts), re.IGNORECASE)
+
+
+def tidy_quote(quote: Any, texts: dict[str, list[str]] | None) -> Any:
+    """Undo small slips that make a word-for-word quote look approximate, so it is found word for word and the
+    check does not fall back to fuzzy matching (half a minute or more per quote in a long review):
+    - a period run into the `...` (`air....Without`, then `.without` is looked for);
+    - a period added at the end or start of a piece where the paper has none (`84% yield.` for
+      `84% yield (Table 1, entry 6).`);
+    - a reference number left out (`(Scheme 12). In contrast` for `(Scheme 12).26 In contrast`) or the PDF's spacing
+      around brackets tidied (`(S)- 2a` for `( S )- 2a`): the piece is replaced by the paper's own wording.
+    Words and digits are never changed. The tidied quote is used only when it is then found word for word on one
+    page; otherwise the quote goes to the check unchanged and is matched approximately as before."""
+    if not texts or not isinstance(quote, str):
+        return quote
+    pages = [normalize_text(page) for layout in texts.values() for page in layout]
+    display_pages: list[str] = []
+
+    def found(text: str) -> bool:
+        parts = [part.strip() for part in _ELLIPSIS.split(normalize_text(text)) if len(part.strip()) >= 8]
+        return bool(parts) and any(all(part in page for part in parts) for page in pages)
+
+    def paper_wording(text: str) -> str | None:
+        pattern = _loose_pattern(text)
+        if pattern is None:
+            return None
+        if not display_pages:
+            display_pages.extend(paper_digest.display_text(page) for layout in texts.values() for page in layout)
+        return next((match.group(0) for page in display_pages for match in [pattern.search(page)] if match), None)
+
+    if found(quote):
+        return quote
+    pieces = _ELLIPSIS_SPLIT.split(_RUN_ON_ELLIPSIS.sub(". ... ", quote))
+    for index in range(0, len(pieces), 2):  # even items are text, odd items the `...` between them
+        piece = pieces[index]
+        if len(normalize_text(piece)) < 8 or found(piece):
+            continue
+        candidates = [piece.strip(), piece.rstrip().rstrip(".").strip(), piece.lstrip().lstrip(".").strip(),
+                      piece.strip().strip(".").strip()]
+        replacement = next((candidate for candidate in candidates if found(candidate)), None)
+        if replacement is None:
+            replacement = next((wording for candidate in dict.fromkeys(candidates)
+                                for wording in [paper_wording(candidate)] if wording), None)
+        if replacement is not None:
+            pieces[index] = (" " if piece[:1].isspace() else "") + replacement + (" " if piece[-1:].isspace() else "")
+    tidied = "".join(pieces)
+    return tidied if found(tidied) else quote
+
+
+def explain_quote_not_found(record: dict[str, Any], texts: dict[str, list[str]] | None) -> None:
+    """`quote_not_found` only says that the quote is not in the paper. When every piece of it is there word for
+    word, the pieces are on different pages, or on one page in different text layouts (locate_quote wants all of
+    them in one layout, and table rows are a layout of their own, apart from the sentences): say which in a
+    `hint`, so the fix is the right one."""
+    error = next((item for item in record["errors"] if item["code"] == "quote_not_found"), None)
+    if error is None or not texts:
+        return
+    parts = [part.strip() for part in _ELLIPSIS.split(normalize_text(record.get("quote") or "")) if len(part.strip()) >= 8]
+    if len(parts) < 2:
+        return
+    layouts = [[normalize_text(page) for page in pages] for pages in texts.values()]
+    pages_of: list[set[int]] = []
+    for part in parts:
+        pages = {number for layout in layouts for number, page in enumerate(layout, 1) if part in page}
+        if not pages:
+            return  # a piece that is not in the paper: the message is right as it is
+        pages_of.append(pages)
+    common = set.intersection(*pages_of)
+    if common:
+        page = min(common)
+        error["hint"] = (f"every piece is on page {page}, but table rows ([p{page} row]) and sentences ([p{page}]) are "
+                         "separate text layouts and cannot be joined in one quote: quote the rows with their table "
+                         "note ([note]), or the sentence, and put the other in a second finding.")
+    else:
+        where = ", ".join("/".join(f"p{number}" for number in sorted(pages)) for pages in pages_of)
+        error["hint"] = (f"every piece is in the paper, but not on one page ({where}): join only pieces of one page, "
+                         "or make separate findings.")
 
 
 # ---------------------------------------------------------------------------
@@ -863,7 +1094,8 @@ def build_sheet(project_dir: str | Path, *, force: bool = False) -> dict[str, An
     return {
         "sheet_path": str(path),
         "row_count": len(rows),
-        "skipped": len(verified) - len(rows),
+        # Rejected and duplicate drafts; a paper's `no_findings` line is not a draft left out.
+        "skipped": sum(1 for record in verified if record.get("status") not in ("ok", "skipped")),
         "with_checks": sum(bool(row["checks"]) for row in rows),
     }
 
