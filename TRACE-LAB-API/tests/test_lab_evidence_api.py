@@ -60,6 +60,20 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+# A page of ordinary sentences for the digest and page-view test. The test PDF wraps its text at 80 characters, as a
+# real paper does, and pdftotext then returns those lines differently: the xpdf build Git ships (a developer's PC) joins
+# them into one paragraph, Poppler (the server's image) keeps every visual line. _LONG cannot show that both give the
+# same sentences: it repeats one sentence that ends in "25 C." (a unit, not a sentence end), so it is one long
+# "sentence" that only the xpdf output lets through. Sentences that end in a plain full stop are split the same way
+# from either output.
+_PROSE_PAGE = (
+    "The oxidation of diol 1a in toluene gave lactone 2a in 87% yield under the standard conditions. "
+    "Replacing TEMPO with 4-OH-TEMPO lowered the yield to 52% after 12 h. "
+    "Under air instead of oxygen, only 38% of 2a was obtained. "
+    "Without KCl, no lactone was detected."
+)
+
+
 class _EvidenceApi(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -139,7 +153,8 @@ class PaperRoundTripTests(_EvidenceApi):
         self.assertIn("needs_ocr", scanned.json()["detail"])
 
     def test_digests_pages_and_the_papers_left_to_draft(self):
-        added = self.add_papers(("good.pdf", self.paper), ("scan.pdf", _minimal_pdf(["", ""])))
+        paper = _minimal_pdf([_LONG + " doi 10.1002/cjoc.202200768.", _PROSE_PAGE])
+        added = self.add_papers(("good.pdf", paper), ("scan.pdf", _minimal_pdf(["", ""])))
         self.assertEqual([item["label"] for item in added["papers"]], ["P1", "P2"])
         source_id = added["papers"][0]["source_id"]
 
